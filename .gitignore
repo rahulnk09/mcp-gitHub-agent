@@ -1,0 +1,7 @@
+# Ignore virtualenv directory
+.env
+# Ignore e file
+e
+# Ignore pycache directories
+**/__pycache__/
+.vscode/

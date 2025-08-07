@@ -1,40 +1,44 @@
+# utils/logger.py
+
 import logging
-import os
+import sys
 
-class AppLogger:
+# Store configured logger names to avoid re-configuring
+_configured_loggers = set()
+
+def setup_logger(name: str = "mcp_app", level: int = logging.INFO) -> logging.Logger:
     """
-    A custom logger class for the application.
-    It can be imported into different files and logs messages
-    along with the filename where the log call was made.
+    Sets up and returns a logger. Avoids adding duplicate handlers.
+
+    This function is idempotent: calling it multiple times with the same name
+    will not add more handlers.
+
+    Args:
+        name (str): The name of the logger.
+        level (int): The minimum logging level.
+
+    Returns:
+        A configured logging.Logger instance.
     """
+    # Use the name to check if we've already configured this logger
+    if name in _configured_loggers:
+        return logging.getLogger(name)
 
-    def __init__(self, name: str = "my_app", level: int = logging.INFO):
-        """
-        Initializes the logger.
-        Args:
-            name (str): The name of the logger (e.g., 'my_app', or __name__ for module-specific).
-            level (int): The minimum logging level (e.g., logging.INFO, logging.DEBUG).
-        """
-        self.logger = logging.getLogger(name)
-        self.logger.setLevel(level)
-        self.logger.propagate = False
+    logger = logging.getLogger(name)
+    logger.setLevel(level)
+    logger.propagate = False # Prevent logs from being passed to the root logger
 
-        # Create a console handler to output logs to stderr
-        console_handler = logging.StreamHandler()
+    # Use sys.stdout for output, which is common for modern containerized apps
+    console_handler = logging.StreamHandler(sys.stdout)
+    
+    formatter = logging.Formatter(
+        '%(asctime)s - %(name)s - %(levelname)s - [%(filename)s:%(lineno)d] - %(message)s'
+    )
+    console_handler.setFormatter(formatter)
 
-        formatter = logging.Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s'
-        )
-        console_handler.setFormatter(formatter)
+    # Ensure no handlers are added if one already exists for any reason
+    if not logger.handlers:
+        logger.addHandler(console_handler)
 
-        # Add the console handler to the logger
-        if not self.logger.handlers:
-            self.logger.addHandler(console_handler)
-
-        self._initialized = True # Mark as initialized
-
-    def get_logger(self) -> logging.Logger:
-        """
-        Returns the configured logging.Logger instance.
-        """
-        return self.logger
+    _configured_loggers.add(name)
+    return logger

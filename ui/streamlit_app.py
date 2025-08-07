@@ -1,148 +1,128 @@
+# ui/streamlit_app.py
+
 import streamlit as st
 import httpx
 import asyncio
 import uuid
-from utils.models import InvokeRequest, InvokeResponse # Corrected import from ui_models to utils.models
+import sys
+import os
+import json
+
+# --- Path Setup ---
+# Add the project root to the Python path to allow imports from `backend`
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+# FIXED: Import the correct models for request and streaming
+from backend.utils.models import InvokeRequest, StreamChunk
 
 # --- Configuration ---
-FASTAPI_BACKEND_URL = "http://localhost:8003"
+BACKEND_URL = os.getenv("BACKEND_URL", "http://localhost:8003")
 
-# --- Streamlit App ---
-st.set_page_config(page_title="MCP Demo", layout="centered")
-st.title("MCP Demo App")
+# --- Streamlit Page Setup ---
+st.set_page_config(page_title="GitHub Agent", layout="wide")
+st.title("🤖 GitHub Agent")
 
-# Initialize chat history (FOR UI DISPLAY ONLY)
+# --- Session State Initialization ---
 if "messages" not in st.session_state:
     st.session_state.messages = []
-    st.session_state.messages.append({"role": "assistant", "content": "Hello! How can I assist you with repository information or general queries?"})
+if "thread_id" not in st.session_state:
     st.session_state.thread_id = str(uuid.uuid4())
-    st.session_state.initial_greeting_sent = False
+    st.info(f"New conversation started with Thread ID: `{st.session_state.thread_id}`")
+    st.session_state.messages.append({"role": "assistant", "content": "Hello! I am a GitHub expert. How can I assist you today?"})
 
-# Display chat messages from history on app rerun
+# --- UI Display ---
+# Display chat history
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
-        # Check if the message is a structured response (from the assistant with thinking content)
-        if msg["role"] == "assistant" and msg.get("type") == "structured_response":
-            if msg["thinking_content"]:
-                with st.expander("Agent Thinking Process"):
-                    st.markdown(msg["thinking_content"])
-            st.markdown(msg["main_content"])
-        else:
-            st.markdown(msg["content"])
+        st.markdown(msg["content"])
 
-# Function to send messages to FastAPI and stream response
-async def send_chat_message_and_stream(user_message: str, thread_id: str):
-    placeholder = st.empty()
-    main_response_content = ""
-    thinking_process_content = ""
+# --- Backend Communication ---
+async def stream_agent_response(user_query: str, thread_id: str):
+    """Streams the agent's response and updates the UI in real-time."""
+    
+    # Use placeholders for real-time updates
+    thinking_expander = st.expander("🤔 Agent is thinking...")
+    thinking_placeholder = thinking_expander.empty()
+    answer_placeholder = st.empty()
+    
+    thinking_content = ""
+    answer_content = ""
 
-    async with httpx.AsyncClient(timeout=None) as client:
-        try:
-            async with client.stream(
-                "POST",
-                f"{FASTAPI_BACKEND_URL}/invoke",
-                json=InvokeRequest(query=user_message, thread_id=thread_id).model_dump(),
-                headers={"Accept": "text/event-stream"}
-            ) as response:
-                response.raise_for_status()
+    try:
+        async with httpx.AsyncClient(timeout=None) as client:
+            request = InvokeRequest(query=user_query, thread_id=thread_id)
+            async with client.stream("POST", f"{BACKEND_URL}/invoke", json=request.model_dump()) as response:
+                response.raise_for_status() # Raise exception for 4xx/5xx errors
 
+                # Process the stream of Server-Sent Events (SSE)
                 buffer = ""
-                async for chunk_bytes in response.aiter_bytes():
-                    chunk_text = chunk_bytes.decode('utf-8')
-                    buffer += chunk_text
+                async for chunk in response.aiter_text():
+                    buffer += chunk
+                    while "\n\n" in buffer:
+                        event_data, buffer = buffer.split("\n\n", 1)
+                        if not event_data.startswith("data:"):
+                            continue
 
-                    parts = buffer.split('\n\n')
-                    buffer = parts.pop()
+                        json_string = event_data.removeprefix("data: ")
+                        if json_string == "[DONE]":
+                            return answer_content
 
-                    for part in parts:
-                        if part.startswith('data: '):
-                            json_string = part[len('data: '):]
-                            if json_string == '[DONE]':
-                                print("Stream DONE signal received.")
-                                placeholder.empty()
-                                return main_response_content, thinking_process_content
+                        # FIXED: Parse the new StreamChunk model
+                        try:
+                            chunk_obj = StreamChunk.model_validate_json(json_string)
 
-                            try:
-                                parsed_data = InvokeResponse.model_validate_json(json_string)
+                            # IMPROVED: Simplified logic based on the event type
+                            if chunk_obj.event == "agent_tool_planning":
+                                tools = chunk_obj.data.get('tools', [])
+                                thinking_content += f"- **Planning to use tool(s):** `{', '.join(tools)}`\n"
+                            
+                            elif chunk_obj.event == "tool_output":
+                                tool_name = chunk_obj.data.get('tool_name', 'Unknown Tool')
+                                output = chunk_obj.data.get('output', 'No output.')
+                                # Use a detail expander for potentially large tool outputs
+                                thinking_content += f"- **Output from `{tool_name}`:**\n"
+                                thinking_content += f"  ```\n{json.dumps(output, indent=2)}\n  ```\n"
 
-                                if parsed_data.response in ["assistant", "assistant_response", "assistant_final_answer"]:
-                                    if main_response_content:
-                                        main_response_content += "\n\n" + parsed_data.content
-                                    else:
-                                        main_response_content += parsed_data.content
-                                elif parsed_data.response == "agent_tool_planning":
-                                    if thinking_process_content and not thinking_process_content.endswith('\n'):
-                                        thinking_process_content += "\n"
-                                    thinking_process_content += f"\n*Agent is planning: {parsed_data.content}*\n\n"
-                                elif parsed_data.response == "tool_output_received":
-                                    if thinking_process_content and not thinking_process_content.endswith('\n'):
-                                        thinking_process_content += "\n"
-                                    thinking_process_content += f"\n*Tool Output: {parsed_data.content}*\n"
-                                elif parsed_data.response in ["stream_error", "serialization_error", "error"]:
-                                    st.error(f"Agent Error: {parsed_data.content}")
-                                    thinking_process_content += f"\n\n[ERROR: {parsed_data.content}]\n"
+                            elif chunk_obj.event in ["agent_response", "final_answer"]:
+                                answer_content += chunk_obj.data.get("content", "")
 
-                                # Update the temporary placeholder
-                                combined_streaming_display = ""
-                                if thinking_process_content:
-                                    combined_streaming_display += thinking_process_content
-                                if main_response_content:
-                                    if thinking_process_content:
-                                        combined_streaming_display += "\n---\n"
-                                    combined_streaming_display += main_response_content
+                            elif chunk_obj.event == "error":
+                                error_message = chunk_obj.data.get("message", "An unknown error occurred.")
+                                st.error(f"Agent Error: {error_message}")
+                                thinking_content += f"- **ERROR:** {error_message}\n"
 
-                                placeholder.markdown(combined_streaming_display + "▌")
+                            # Update UI placeholders
+                            thinking_placeholder.markdown(thinking_content)
+                            answer_placeholder.markdown(answer_content + "▌") # Blinking cursor effect
 
-                            except Exception as e:
-                                print(f"Error parsing SSE data: {e} | Raw data: {json_string}")
-                                st.error(f"Error processing streamed data: {e}. Raw: {json_string[:100]}...")
-                                combined_streaming_display = ""
-                                if thinking_process_content:
-                                    combined_streaming_display += thinking_process_content
-                                combined_streaming_display += f"\n\n[STREAM PARSE ERROR]\n"
-                                placeholder.markdown(combined_streaming_display + "▌")
+                        except (json.JSONDecodeError, ValueError) as e:
+                            #logger.error(f"Error parsing SSE data: {e} | Raw: {json_string}")
+                            thinking_content += f"- **STREAM ERROR:** Could not parse data.\n"
+                            thinking_placeholder.markdown(thinking_content)
 
+    except httpx.ConnectError as e:
+        st.error(f"Connection Error: Could not connect to the backend at `{BACKEND_URL}`. Is the server running?")
+    except httpx.HTTPStatusError as e:
+        st.error(f"HTTP Error: {e.response.status_code} - The backend returned an error.")
+    except Exception as e:
+        st.error(f"An unexpected error occurred: {str(e)}")
+    
+    # Final cleanup of the cursor
+    answer_placeholder.markdown(answer_content)
+    return answer_content
 
-        except httpx.RequestError as e:
-            st.error(f"Error connecting to backend: {e}. Is the FastAPI server running at {FASTAPI_BACKEND_URL}?")
-            print(f"HTTPX Request Error: {e}")
-            return f"Error connecting to backend: {e}", ""
-        except httpx.HTTPStatusError as e:
-            st.error(f"Backend returned an HTTP error: {e.response.status_code} - {e.response.text}")
-            print(f"HTTPX Status Error: {e}")
-            return f"Backend returned an HTTP error: {e.response.status_code} - {e.response.text}", ""
-        except Exception as e:
-            st.error(f"An unexpected error occurred during streaming: {e}")
-            print(f"Unexpected Streaming Error: {e}")
-            return f"An unexpected error occurred during streaming: {e}", ""
-
-    # Fallback
-    return main_response_content, thinking_process_content
-
-
-# --- Main Streamlit Chat Input and Display Logic ---
-if prompt := st.chat_input("Ask me about repositories or anything else..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
+# --- Chat Input Logic ---
+if user_prompt := st.chat_input("Ask about a GitHub repository..."):
+    # Add user message to UI and history
+    st.session_state.messages.append({"role": "user", "content": user_prompt})
     with st.chat_message("user"):
-        st.markdown(prompt)
+        st.markdown(user_prompt)
 
+    # Get assistant response and display it
     with st.chat_message("assistant"):
-        main_content, thinking_content = asyncio.run(send_chat_message_and_stream(prompt, st.session_state.thread_id))
+        final_response = asyncio.run(stream_agent_response(user_prompt, st.session_state.thread_id))
 
-        # Render the thinking content
-        if thinking_content:
-            with st.expander("Agent Thinking Process"):
-                st.markdown(thinking_content)
-
-        # Render the main assistant
-        st.markdown(main_content)
-
-        # Store the structured response
-        st.session_state.messages.append({
-            "role": "assistant",
-            "type": "structured_response",
-            "main_content": main_content,
-            "thinking_content": thinking_content
-        })
-
-    st.rerun()
+    # Add the final assistant response to history
+    if final_response:
+        st.session_state.messages.append({"role": "assistant", "content": final_response})
+        # Rerun to clear the temporary streaming placeholders and show the final state
+        st.rerun()

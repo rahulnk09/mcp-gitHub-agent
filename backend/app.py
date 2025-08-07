@@ -1,139 +1,113 @@
-# Import standard libraries
-import asyncio
 import uvicorn
-from fastapi import FastAPI
+import logging
+from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
-from langchain_core.messages import AIMessage, ToolMessage, HumanMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 # Import custom modules
-from utils.logger import AppLogger
+# FIXED: Use the refactored setup_logger function
+from utils.logger import setup_logger
 from agents.agent import ReactGraphAgent
-from utils.models import InvokeRequest, InvokeResponse
+# FIXED: Import the new StreamChunk model along with others
+from utils.models import InvokeRequest, StreamChunk
+
+# --- Global Variables ---
+# Use a global logger instance
+logger = setup_logger("main_app")
 
 # --- Lifespan Management ---
-# Define async context manager for lifespan management
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
-    Lifespan management for the app
+    Manages the application's lifespan. Initializes the agent on startup.
     """
-    # Initialize logger
-    logger = AppLogger(__name__).get_logger()
+    logger.info("Application startup...")
 
-    # Initialize the agent
-    app.agent = ReactGraphAgent(logger)
+    # IMPROVED: Define the MCP server configuration here for clarity.
+    mcp_config = {
+        "github": {
+            "transport": "streamable_http",
+            "url": "http://127.0.0.1:9002/mcp/",
+        }
+    }
+    # FIXED: Pass logger and config to the agent constructor.
+    app.agent = ReactGraphAgent(logger, mcp_config=mcp_config)
     await app.agent.initiate()
+    logger.info("Agent initialized successfully.")
 
-    # Yield the agent to the app
     yield
 
-    # Close the agent
-    await app.agent.close()
+    # FIXED: The agent has no close() method. No cleanup needed.
+    logger.info("Application shutdown.")
 
 # --- FastAPI App ---
-app = FastAPI(name= "main_agent", lifespan= lifespan)
+app = FastAPI(title="MCP Agent Server", lifespan=lifespan)
+
+# IMPROVEMENT: Add CORS middleware to allow frontend access.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # In production, restrict this to your frontend's domain
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # --- Routes ---
 @app.post("/invoke")
-async def invoke_agent(query: InvokeRequest):
+async def invoke_agent(request: Request, body: InvokeRequest):
     """
-    Stream the agent's response
+    Invokes the agent and streams its step-by-step thinking and execution process.
     """
+    agent: ReactGraphAgent = request.app.agent
+
     async def generate_stream():
-        # Iterate over raw state changes yielded by agent.stream_invoke
+        """Generates Server-Sent Events from the agent's execution stream."""
         try:
-            async for state_change in app.agent.stream_invoke(query= query.query, thread_id= query.thread_id):
-                response_to_send : InvokeResponse | None = None
+            # IMPROVED: Streamlined logic for processing state changes.
+            async for state_change in agent.stream_invoke(query=body.query, thread_id=body.thread_id):
+                chunk = None
 
-                if "__end__" in state_change:
-                    final_message = state_change["__end__"].get("messages", [])
-                    if final_message:
-                        last_msg = final_message[-1]
-                        if isinstance(last_msg, AIMessage):
-                            response_to_send = InvokeResponse(
-                                response= "assistant_final_answer",
-                                content= last_msg.content
-                            )
-                        else:
-                            response_to_send = InvokeResponse(
-                                response= "graph_ended",
-                                content= f"Graph finished. Last message type: {type(last_msg).__name__}"
-                            )
+                # Check which node's output we have received
+                if "agent" in state_change:
+                    msg = state_change["agent"]["messages"][-1]
+                    if msg.tool_calls:
+                        chunk = StreamChunk(
+                            event="agent_tool_planning",
+                            data={"tools": [tc["name"] for tc in msg.tool_calls]}
+                        )
                     else:
-                        response_to_send = InvokeResponse(
-                            response= "graph_ended",
-                            content= "Graph finished. No messages in the final state."
-                        )
-                    if response_to_send:
-                        yield f"data: {response_to_send.model_dump_json()}\n\n"
-                    yield "data: [DONE]\n\n"
-                    return
+                        chunk = StreamChunk(event="agent_response", data={"content": msg.content})
 
-                # Process agent messages (output from the 'agent' node)
-                elif "agent" in state_change and "messages" in state_change["agent"]:
-                    last_msg = state_change["agent"]["messages"][-1]
-                    if isinstance(last_msg, AIMessage):
-                        if last_msg.tool_calls:
-                            # Agent has decided to call tools
-                            response_to_send = InvokeResponse(
-                                response= "agent_tool_planning",
-                                content= f"Agent is calling tools: {', '.join(tool.get('name') for tool in last_msg.tool_calls)} tool(s)."
-                            )
-                        else:
-                            logger.info(f"Assistant message detected: {last_msg.content}")
-                            response_to_send = InvokeResponse(
-                                response= "assistant_response",
-                                content= last_msg.content
-                            )
-                    elif isinstance(last_msg, HumanMessage):
-                        logger.info(f"Human message detected: {last_msg.content}")
-                        response_to_send = InvokeResponse(
-                            response= "user_input_processed",
-                            content= last_msg.content
+                elif "tools" in state_change:
+                    msg = state_change["tools"]["messages"][-1]
+                    if isinstance(msg, ToolMessage):
+                        chunk = StreamChunk(
+                            event="tool_output",
+                            data={"tool_name": msg.name, "output": msg.content}
                         )
 
-                # Process tools messages (output from the 'tools' node)
-                elif "tools" in state_change and "messages" in state_change["tools"]:
-                    last_msg = state_change["tools"]["messages"][-1]
-                    if isinstance(last_msg, ToolMessage):
-                        # Tool execution output received
-                        response_to_send = InvokeResponse(
-                            response= "tool_output_received",
-                            content= f"Tool name: {last_msg.name}\nOutput: {last_msg.content}"
-                        )
-                    elif isinstance(last_msg, AIMessage) and last_msg.tool_calls:
-                        # This case might indicate the tool node is about to execute tools
-                        response_to_send = InvokeResponse(
-                            response= "tool_execution_start",
-                            content= f"Executing tool(s)."
-                        )
-                if response_to_send:
-                    try:
-                        json_response = response_to_send.model_dump_json()
-                        yield f"data: {json_response}\n\n"
-                    except Exception as e:
-                        # Handle serialization errors gracefully
-                        error_result = InvokeResponse(
-                            response= "serialization_error",
-                            content= f"Error serializing response: {str(e)}"
-                        )
-                        yield f"data: {error_result.model_dump_json()}\n\n"
-                else:
-                    # If no specific response type is matched, do nothing or log
-                    pass
+                elif "__end__" in state_change:
+                    final_msg = state_change["__end__"]["messages"][-1]
+                    chunk = StreamChunk(event="final_answer", data={"content": final_msg.content})
+
+                # Yield the chunk if one was created
+                if chunk:
+                    yield f"data: {chunk.model_dump_json()}\n\n"
+
         except Exception as e:
-            # Catch any unexpected errors during stream generation
-            error_result = InvokeResponse(
-                response= "stream_error",
-                content= f"Error streaming agent response: {str(e)}"
-            )
-            yield f"data: {error_result.model_dump_json()}\n\n"
+            logger.error(f"Error during agent stream for thread {body.thread_id}: {e}", exc_info=True)
+            error_chunk = StreamChunk(event="error", data={"message": f"An unexpected error occurred: {e}"})
+            yield f"data: {error_chunk.model_dump_json()}\n\n"
         finally:
+            # Signal the end of the stream to the client
             yield "data: [DONE]\n\n"
+            logger.info(f"Stream completed for thread {body.thread_id}")
+
     return StreamingResponse(generate_stream(), media_type="text/event-stream")
 
 # --- Main ---
 if __name__ == "__main__":
+    # Note: Using reload=True is great for development, but should be False in production.
     uvicorn.run("app:app", host="127.0.0.1", port=8003, reload=True)
